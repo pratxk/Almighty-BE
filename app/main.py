@@ -27,9 +27,10 @@ from app.cache import build_cached_trace, get_response_cache
 from app.config import settings
 from app.db import (create_conversation, create_job, delete_document,
                     get_conversation_by_run, get_corpus_stats, get_document,
-                    get_job, init_db, list_conversations, list_documents,
-                    list_jobs, update_job)
+                    get_job, get_memory, init_db, list_conversations,
+                    list_documents, list_jobs, update_job, upsert_memory)
 from app.graph import run_adaptive_rag, run_adaptive_rag_stream
+from app.memory import answer_from_memory, build_summary, is_memory_question
 from app.guardrails import guardrail_status, normalize_roles
 from app.jwt_tokens import require_jwt_secret
 from app.run_store import get_run_trace, save_run_trace
@@ -158,9 +159,52 @@ def _serve_cached(entry: dict, hit_type: str, question: str, corpus: dict,
     }
 
 
+
+async def _refresh_memory(owner_id: str) -> str:
+    """Rebuild the rolling memory summary from recent turns and store
+    it in Postgres. Best-effort: memory must never break chat."""
+    try:
+        turns = await list_conversations(owner_id=owner_id, limit=60)
+        summary = build_summary(turns)
+        await upsert_memory(owner_id, summary, len(turns))
+        return summary
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Memory refresh failed (%s)", exc)
+        return ""
+
+
+async def _memory_answer(owner_id: str, question: str) -> dict:
+    """Answer a memory-intent question from past-conversation
+    summaries, labelled as memory (route=memory, no document
+    sources). Backfills from existing conversation rows on first use,
+    so chats from before memory existed are remembered too."""
+    mem = await get_memory(owner_id)
+    summary = (mem or {}).get("summary") or ""
+    if not summary:
+        summary = await _refresh_memory(owner_id)
+    run_id = str(uuid.uuid4())
+    answer = answer_from_memory(summary)
+    trace = {"run_id": run_id, "question": question, "route": "memory",
+             "steps": [{"step": "memory", "status": "done",
+                        "detail": "Answered from cross-conversation memory, not documents"}],
+             "llm_calls": [], "memory": {"used": True,
+                                         "lines": len([l for l in summary.splitlines() if l.strip()])}}
+    save_run_trace(trace, owner_id=owner_id)
+    result = {"answer": answer, "confidence": 0.9 if summary else 0.5,
+              "sources": [], "route": "memory", "retries": 0,
+              "run_id": run_id, "trace": trace, "cached": False,
+              "llm_calls": 0,
+              "memory": {"used": True, "summary_lines": trace["memory"]["lines"]}}
+    await create_conversation(question=question, answer=answer,
+                              confidence=result["confidence"], sources=[],
+                              run_id=run_id, trace=trace, owner_id=owner_id)
+    return result
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest, user: dict = Depends(require_user)) -> dict:
     owner_id = user["id"]
+    if is_memory_question(req.question) and not req.history:
+        return await _memory_answer(owner_id, req.question)
     corpus = await get_corpus_stats(owner_id=owner_id)
     cache = get_response_cache()
     documents = await list_documents(owner_id=owner_id)
@@ -187,6 +231,7 @@ async def chat(req: ChatRequest, user: dict = Depends(require_user)) -> dict:
             confidence=result["confidence"], sources=result["sources"],
             run_id=result["run_id"], trace=result["trace"],
             owner_id=owner_id)
+        await _refresh_memory(owner_id)
         return result
     # The graph is synchronous (httpx + LangGraph); run it off the event loop.
     # A failure anywhere in the run (e.g. upstream AI quota) is a 503 with
@@ -212,6 +257,7 @@ async def chat(req: ChatRequest, user: dict = Depends(require_user)) -> dict:
         question=req.question, answer=result["answer"],
         confidence=result["confidence"], sources=result["sources"],
         run_id=result["run_id"], trace=result["trace"], owner_id=owner_id)
+    await _refresh_memory(owner_id)
     return {
         "answer": result["answer"], "confidence": result["confidence"],
         "sources": result["sources"], "route": result["route"],
@@ -235,6 +281,23 @@ async def chat_stream(req: ChatRequest, request: Request,
     of timing out. The conversation is persisted once the stream finishes.
     """
     owner_id = user["id"]
+    if is_memory_question(req.question) and not req.history:
+        mem_result = await _memory_answer(owner_id, req.question)
+
+        async def memory_events():
+            step = mem_result["trace"]["steps"][0]
+            yield f"data: {json.dumps({'type': 'step', 'node': 'memory', 'step': 'memory', 'status': 'running'})}\n\n"
+            yield f"data: {json.dumps({'type': 'step', 'node': 'memory', 'step': 'memory', 'status': 'done', 'detail': step.get('detail', ''), 'data': step})}\n\n"
+            words = str(mem_result["answer"]).split(" ")
+            for i in range(0, len(words), 8):
+                chunk = " ".join(words[i:i + 8]) + (" " if i + 8 < len(words) else "")
+                yield f"data: {json.dumps({'type': 'token', 'delta': chunk})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', **mem_result})}\n\n"
+
+        return StreamingResponse(
+            memory_events(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                     "Connection": "keep-alive"})
     corpus = await get_corpus_stats(owner_id=owner_id)
     cache = get_response_cache()
     documents = await list_documents(owner_id=owner_id)
@@ -327,6 +390,7 @@ async def chat_stream(req: ChatRequest, request: Request,
                         run_id=done_payload.get("run_id", ""),
                         trace=done_payload.get("trace") or {},
                         owner_id=owner_id)
+                    await _refresh_memory(owner_id)
                 except Exception as exc:  # noqa: BLE001 - persistence must not break the stream
                     logger.warning("Could not persist streamed conversation: %s", exc)
                 # Best-effort cache store so the next identical question
@@ -527,3 +591,14 @@ async def conversations(limit: int = 50,
                         user: dict = Depends(require_user)) -> dict:
     return {"conversations": await list_conversations(owner_id=user["id"],
                                                       limit=limit)}
+
+
+@app.get("/api/memory")
+async def memory_endpoint(user: dict = Depends(require_user)) -> dict:
+    """The caller's cross-conversation memory summary (own rows only)."""
+    mem = await get_memory(user["id"])
+    if mem is None:
+        summary = await _refresh_memory(user["id"])
+        mem = await get_memory(user["id"]) or {"summary": summary,
+                                               "turn_count": 0}
+    return {"memory": mem}

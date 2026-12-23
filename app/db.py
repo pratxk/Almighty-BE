@@ -198,6 +198,29 @@ class User(Base):
         }
 
 
+class ConversationMemory(Base):
+    """Rolling cross-conversation memory summary, one row per user.
+
+    Lives in hosted Postgres (Neon) beside auth/conversations so it
+    survives Render restarts. ``summary`` is extractive lines built by
+    app/memory.py — memory is labelled as memory, never as document
+    sources (see memory.py)."""
+
+    __tablename__ = "conversation_memories"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    turn_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
+                                                 default=_utcnow, onupdate=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {"owner_id": self.owner_id, "summary": self.summary,
+                "turn_count": self.turn_count,
+                "updated_at": self.updated_at.isoformat() if self.updated_at else None}
+
+
 class RefreshToken(Base):
     """One refresh token. The raw token lives only in the user's
     HttpOnly cookie; here only its SHA-256 hash is stored, so a
@@ -510,3 +533,33 @@ async def clear_job_bytes(job_id: str) -> None:
         if row is not None and row.file_data is not None:
             row.file_data = None
             await session.commit()
+
+
+# --- cross-conversation memory -------------------------------------------
+
+async def get_memory(owner_id: str) -> dict | None:
+    async with get_session() as session:
+        row = (await session.execute(
+            select(ConversationMemory).where(
+                ConversationMemory.owner_id == owner_id)
+        )).scalars().first()
+        return row.to_dict() if row else None
+
+
+async def upsert_memory(owner_id: str, summary: str,
+                        turn_count: int) -> dict:
+    async with get_session() as session:
+        row = (await session.execute(
+            select(ConversationMemory).where(
+                ConversationMemory.owner_id == owner_id)
+        )).scalars().first()
+        if row is None:
+            row = ConversationMemory(owner_id=owner_id, summary=summary,
+                                     turn_count=turn_count)
+            session.add(row)
+        else:
+            row.summary = summary
+            row.turn_count = turn_count
+            row.updated_at = _utcnow()
+        await session.commit()
+        return row.to_dict()

@@ -171,7 +171,7 @@ if _HAS_PYDANTIC_SETTINGS:
         # local demo; default is ON.
         GUARDRAILS_ENABLED: bool = True
         GUARDRAIL_DEFAULT_ROLE: str = "employee"
-        GUARDRAIL_BLOCKED_TOPICS: str = "compensation,personal_data,credentials"
+        GUARDRAIL_BLOCKED_TOPICS: str = "personal_data,credentials"
         GUARDRAIL_BLOCKED_PHRASES: str = ""
         GUARDRAIL_PII_TYPES: str = "email,phone,pan,aadhaar,api_key,credit_card"
         GUARDRAIL_STREAM_SCAN: bool = True
@@ -248,7 +248,7 @@ else:
             self.MAX_HISTORY_TURNS = _env_int("MAX_HISTORY_TURNS", 3)
             self.GUARDRAILS_ENABLED = os.environ.get("GUARDRAILS_ENABLED", "true").lower() in ("1", "true", "yes")
             self.GUARDRAIL_DEFAULT_ROLE = env("GUARDRAIL_DEFAULT_ROLE", "employee")
-            self.GUARDRAIL_BLOCKED_TOPICS = env("GUARDRAIL_BLOCKED_TOPICS", "compensation,personal_data,credentials")
+            self.GUARDRAIL_BLOCKED_TOPICS = env("GUARDRAIL_BLOCKED_TOPICS", "personal_data,credentials")
             self.GUARDRAIL_BLOCKED_PHRASES = env("GUARDRAIL_BLOCKED_PHRASES", "")
             self.GUARDRAIL_PII_TYPES = env("GUARDRAIL_PII_TYPES", "email,phone,pan,aadhaar,api_key,credit_card")
             self.GUARDRAIL_STREAM_SCAN = os.environ.get("GUARDRAIL_STREAM_SCAN", "true").lower() in ("1", "true", "yes")

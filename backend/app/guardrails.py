@@ -196,6 +196,14 @@ def check_input(question: str, role: str | None = None) -> dict:
                 break
         if matched_text is None:
             continue
+        if category == "compensation":
+            # Owner asking about their own ingested documents (e.g.
+            # their offer letter): chat retrieval is owner-scoped, so
+            # compensation questions answer from the asker's own KB
+            # for every role. Credentials/personal_data stay blocked.
+            if bypass is None:
+                bypass = category
+            continue
         if category in _PRIVILEGED_CATEGORIES and privileged:
             # Matched a blocked topic, but this role is allowed to ask
             # about it — retrieval (role-filtered) decides what it sees.

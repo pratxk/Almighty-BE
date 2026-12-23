@@ -126,6 +126,11 @@ async def _run_job(job_id: str) -> dict:
                  "approx_tokens": result["approx_tokens"],
                  "chunk_size": result["chunk_size"],
                  "chunk_overlap": result["chunk_overlap"]}
+        pin_key = (job.get("meta") or {}).get("pin_conversation_id")
+        if pin_key and job.get("owner_id"):
+            from app.db import set_pin
+            await set_pin(job["owner_id"], pin_key,
+                          result["document_id"], True)
         await update_job(job_id, status="done", progress=100,
                          done_chunks=result["chunks"], stats=stats)
         logger.info("Ingest job %s done: %s (%d chunks)",

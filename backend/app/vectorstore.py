@@ -321,7 +321,8 @@ class VectorStore:
 
     # -- hybrid search ----------------------------------------------------
     def search(self, query: str, query_embedding: list[float], top_k: int,
-               role: str | None = None, *, owner_id: str) -> list[dict]:
+               role: str | None = None, *, owner_id: str,
+               pinned_document_ids: list[str] | None = None) -> list[dict]:
         """Hybrid dense + BM25 search, RRF fusion, cosine rerank.
 
         Returns [{text, source, title, chunk_index, document_id, score,
@@ -359,9 +360,15 @@ class VectorStore:
             # Owner is a MUST: no point from another user (or with no
             # owner) may leave the server. Roles are a nested SHOULD
             # inside the same MUST, as before.
-            qfilter = Filter(must=[
-                FieldCondition(key="owner_id",
-                               match=MatchValue(value=owner_id)),
+            must = [FieldCondition(key="owner_id",
+                                   match=MatchValue(value=owner_id))]
+            if pinned_document_ids:
+                # Per-chat pinning: only pinned documents may leave
+                # the server for this chat.
+                must.append(FieldCondition(
+                    key="document_id",
+                    match=MatchAny(any=list(pinned_document_ids))))
+            qfilter = Filter(must=must + [
                 Filter(should=[
                     FieldCondition(key="access_roles",
                                    match=MatchAny(any=[role, "employee"])),
@@ -383,7 +390,9 @@ class VectorStore:
             scored = sorted(
                 ((cosine_similarity(query_embedding, m["vector"]), m)
                  for m in self._memory
-                 if m["payload"].get("owner_id") == owner_id),
+                 if m["payload"].get("owner_id") == owner_id
+                 and (not pinned_document_ids
+                      or m["payload"].get("document_id") in pinned_document_ids)),
                 key=lambda x: -x[0])
             for score, m in scored[: max(top_k * 2, 10)]:
                 dense_ranked.append({**m["payload"], "score": float(score),
@@ -416,7 +425,9 @@ class VectorStore:
         # filter there) and on legacy untagged chunks.
         pool = {k: d for k, d in pool.items()
                 if role_can_access(chunk_access_roles(d), role)
-                and d.get("owner_id") == owner_id}
+                and d.get("owner_id") == owner_id
+                and (not pinned_document_ids
+                     or d.get("document_id") in pinned_document_ids)}
         dense_ranked = [d for d in dense_ranked
                         if _key(d) in pool]
         bm25_ranked = [d for d in bm25_ranked

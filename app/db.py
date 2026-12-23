@@ -221,6 +221,21 @@ class ConversationMemory(Base):
                 "updated_at": self.updated_at.isoformat() if self.updated_at else None}
 
 
+class ConversationPin(Base):
+    """A document pinned to one chat (conversation_key is the
+    client-generated chat id). When pins exist for a chat, retrieval
+    is filtered to those documents only; no pins = whole knowledge
+    base. Persisted in Neon, owner-scoped like everything else."""
+
+    __tablename__ = "conversation_pins"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner_id: Mapped[str] = mapped_column(String(36), index=True)
+    conversation_key: Mapped[str] = mapped_column(String(64), index=True)
+    document_id: Mapped[str] = mapped_column(String(36), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 class RefreshToken(Base):
     """One refresh token. The raw token lives only in the user's
     HttpOnly cookie; here only its SHA-256 hash is stored, so a
@@ -563,3 +578,33 @@ async def upsert_memory(owner_id: str, summary: str,
             row.updated_at = _utcnow()
         await session.commit()
         return row.to_dict()
+
+
+async def list_pins(owner_id: str, conversation_key: str) -> list[str]:
+    async with get_session() as session:
+        rows = (await session.execute(
+            select(ConversationPin).where(
+                ConversationPin.owner_id == owner_id,
+                ConversationPin.conversation_key == conversation_key)
+            .order_by(ConversationPin.created_at)
+        )).scalars().all()
+        return [r.document_id for r in rows]
+
+
+async def set_pin(owner_id: str, conversation_key: str,
+                  document_id: str, pinned: bool) -> list[str]:
+    async with get_session() as session:
+        row = (await session.execute(
+            select(ConversationPin).where(
+                ConversationPin.owner_id == owner_id,
+                ConversationPin.conversation_key == conversation_key,
+                ConversationPin.document_id == document_id)
+        )).scalars().first()
+        if pinned and row is None:
+            session.add(ConversationPin(owner_id=owner_id,
+                                        conversation_key=conversation_key,
+                                        document_id=document_id))
+        elif not pinned and row is not None:
+            await session.delete(row)
+        await session.commit()
+    return await list_pins(owner_id, conversation_key)

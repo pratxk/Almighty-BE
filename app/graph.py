@@ -441,9 +441,10 @@ def retrieve(state: dict) -> dict:
     # to the web-search fallback or a clean decline.
     try:
         qvec = embed_query(query)
-        docs = get_vector_store().search(query, qvec, top_k=top_k,
-                                         role=state.get("role"),
-                                         owner_id=state.get("owner_id"))
+        docs = get_vector_store().search(
+            query, qvec, top_k=top_k, role=state.get("role"),
+            owner_id=state.get("owner_id"),
+            pinned_document_ids=state.get("pinned_document_ids") or None)
     except Exception as exc:  # noqa: BLE001 - retrieval must not break chat
         logger.warning("retrieve: local search unavailable (%s); continuing "
                        "with no local docs.", exc)
@@ -827,7 +828,8 @@ def _run_sequential(state: dict) -> dict:
 def run_adaptive_rag(question: str, corpus_stats: dict | None = None,
                      history=None, role: str = "employee",
                      web_search_flag: bool = False,
-                     owner_id: str | None = None) -> dict:
+                     owner_id: str | None = None,
+                     pinned_document_ids: list[str] | None = None) -> dict:
     """Run the adaptive RAG workflow. Returns the full result + trace.
 
     ``history`` is an optional list of prior turns ({role, content}) sent
@@ -857,12 +859,14 @@ def run_adaptive_rag(question: str, corpus_stats: dict | None = None,
         "question": question, "rewritten_question": "",
         "history": _normalize_history(history),
         "role": role, "owner_id": owner_id,
+        "pinned_document_ids": pinned_document_ids or [],
         "documents": [],
         "all_graded": [], "route": "retrieve", "grade": {}, "answer": "",
         "confidence": 0.0, "retries": 0, "trace": trace,
         "top_k": settings.TOP_K, "grounding_action": "ok",
         "web_searched": False, "force_web_search": bool(web_search_flag),
     }
+    trace["pinned_document_ids"] = pinned_document_ids or []
     # Guardrail 1 — input check, before any retrieval or LLM spend.
     # The contextualized (standalone) question is checked too: a benign
     # follow-up ("what about that figure?") that resolves to a blocked
@@ -979,7 +983,8 @@ def _step_detail(node: str, s: dict) -> str:
 def run_adaptive_rag_stream(question: str, corpus_stats: dict | None,
                             emit, history=None, role: str = "employee",
                             web_search_flag: bool = False,
-                            owner_id: str | None = None) -> None:
+                            owner_id: str | None = None,
+                            pinned_document_ids: list[str] | None = None) -> None:
     """Streaming twin of :func:`run_adaptive_rag`.
 
     Runs the same nodes in the same order (sequential path only — the
@@ -1014,6 +1019,7 @@ def run_adaptive_rag_stream(question: str, corpus_stats: dict | None,
         "question": question, "rewritten_question": "",
         "history": _normalize_history(history),
         "role": role, "owner_id": owner_id,
+        "pinned_document_ids": pinned_document_ids or [],
         "documents": [],
         "all_graded": [], "route": "retrieve", "grade": {}, "answer": "",
         "confidence": 0.0, "retries": 0, "trace": trace,

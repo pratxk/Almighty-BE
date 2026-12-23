@@ -27,8 +27,8 @@ from app.cache import build_cached_trace, get_response_cache
 from app.config import settings
 from app.db import (create_conversation, create_job, delete_document,
                     get_conversation_by_run, get_corpus_stats, get_document,
-                    get_job, get_memory, init_db, list_conversations,
-                    list_documents, list_jobs, update_job, upsert_memory)
+                    get_job, get_memory, init_db, list_conversations, list_pins,
+                    list_documents, list_jobs, set_pin, update_job, upsert_memory)
 from app.graph import run_adaptive_rag, run_adaptive_rag_stream
 from app.memory import answer_from_memory, build_summary, is_memory_question
 from app.guardrails import guardrail_status, normalize_roles
@@ -68,6 +68,7 @@ class ChatRequest(BaseModel):
 
 class IngestUrlRequest(BaseModel):
     url: str
+    conversation_id: str | None = None
     # Guardrail access roles for the ingested document (e.g. ["exec"]).
     # None means public (["employee"]).
     access_roles: list[str] | None = None
@@ -205,6 +206,8 @@ async def chat(req: ChatRequest, user: dict = Depends(require_user)) -> dict:
     owner_id = user["id"]
     if is_memory_question(req.question) and not req.history:
         return await _memory_answer(owner_id, req.question)
+    pins = (await list_pins(owner_id, req.conversation_id)
+            if req.conversation_id else [])
     corpus = await get_corpus_stats(owner_id=owner_id)
     cache = get_response_cache()
     documents = await list_documents(owner_id=owner_id)
@@ -217,7 +220,7 @@ async def chat(req: ChatRequest, user: dict = Depends(require_user)) -> dict:
     # it, even for the identical question. A forced web search skips the
     # lookup so the web call actually happens.
     hit, hit_type, qemb, similarity = None, None, None, None
-    if not req.web_search:
+    if not req.web_search and not pins:
         lookup_started = time.perf_counter()
         hit, hit_type, qemb, similarity = await asyncio.to_thread(
             cache.lookup, req.question, req.history, documents, req.role,
@@ -237,9 +240,10 @@ async def chat(req: ChatRequest, user: dict = Depends(require_user)) -> dict:
     # A failure anywhere in the run (e.g. upstream AI quota) is a 503 with
     # a plain message, never a bare 500 — the run is logged for diagnosis.
     try:
-        result = await asyncio.to_thread(run_adaptive_rag, req.question, corpus,
-                                         req.history, req.role, req.web_search,
-                                         owner_id=owner_id)
+        result = await asyncio.to_thread(
+            run_adaptive_rag, req.question, corpus, req.history, req.role,
+            req.web_search, owner_id=owner_id,
+            pinned_document_ids=pins or None)
     except Exception as exc:  # noqa: BLE001 - surfaced as a 503, not a 500
         logger.exception("Chat run failed: %s", exc)
         raise HTTPException(
@@ -298,11 +302,13 @@ async def chat_stream(req: ChatRequest, request: Request,
             memory_events(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
                      "Connection": "keep-alive"})
+    pins = (await list_pins(owner_id, req.conversation_id)
+            if req.conversation_id else [])
     corpus = await get_corpus_stats(owner_id=owner_id)
     cache = get_response_cache()
     documents = await list_documents(owner_id=owner_id)
     hit, hit_type, qemb, similarity = None, None, None, None
-    if not req.web_search:
+    if not req.web_search and not pins:
         lookup_started = time.perf_counter()
         hit, hit_type, qemb, similarity = await asyncio.to_thread(
             cache.lookup, req.question, req.history, documents, req.role,
@@ -356,7 +362,8 @@ async def chat_stream(req: ChatRequest, request: Request,
         try:
             run_adaptive_rag_stream(req.question, corpus, events.put,
                                     req.history, req.role, req.web_search,
-                                    owner_id=owner_id)
+                                    owner_id=owner_id,
+                                    pinned_document_ids=pins or None)
         except Exception as exc:  # noqa: BLE001 - surfaced as an SSE error event
             logger.exception("Streaming run failed: %s", exc)
             events.put({"type": "error", "message": str(exc)})
@@ -434,6 +441,7 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB cap on file uploads
 @app.post("/api/ingest", status_code=202)
 async def ingest(request: Request, file: UploadFile = File(...),
                  access_roles: str | None = Form(None),
+                 conversation_id: str | None = Form(None),
                  user: dict = Depends(require_user)) -> dict:
     """Queue a file ingest. ``access_roles`` is an optional JSON list or
     comma-separated string (e.g. ["exec"] or "hr,exec") tagging the
@@ -472,7 +480,8 @@ async def ingest(request: Request, file: UploadFile = File(...),
     job = await create_job(kind="file", title=Path(file.filename or "upload").stem,
                            source=file.filename or "upload",
                            file_data=data, file_name=file.filename or "",
-                           meta={"access_roles": roles},
+                           meta={"access_roles": roles,
+                                 "pin_conversation_id": conversation_id},
                            owner_id=user["id"])
     try:
         enqueue_ingest_job(job["job_id"])
@@ -500,7 +509,8 @@ async def ingest_url_endpoint(req: IngestUrlRequest,
                             detail="URL must start with http:// or https://")
     roles = normalize_roles(req.access_roles)
     job = await create_job(kind="url", title=url, source=url,
-                           meta={"access_roles": roles},
+                           meta={"access_roles": roles,
+                                 "pin_conversation_id": req.conversation_id},
                            owner_id=user["id"])
     try:
         enqueue_ingest_job(job["job_id"])
@@ -602,3 +612,29 @@ async def memory_endpoint(user: dict = Depends(require_user)) -> dict:
         mem = await get_memory(user["id"]) or {"summary": summary,
                                                "turn_count": 0}
     return {"memory": mem}
+
+
+
+class PinRequest(BaseModel):
+    document_id: str
+    pinned: bool = True
+
+
+@app.get("/api/conversations/{conversation_key}/pins")
+async def get_pins(conversation_key: str,
+                   user: dict = Depends(require_user)) -> dict:
+    return {"conversation_id": conversation_key,
+            "pinned_document_ids": await list_pins(user["id"],
+                                                   conversation_key)}
+
+
+@app.post("/api/conversations/{conversation_key}/pins")
+async def post_pin(conversation_key: str, req: PinRequest,
+                   user: dict = Depends(require_user)) -> dict:
+    doc = await get_document(req.document_id, owner_id=user["id"])
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    pins = await set_pin(user["id"], conversation_key,
+                         req.document_id, req.pinned)
+    return {"conversation_id": conversation_key,
+            "pinned_document_ids": pins}
